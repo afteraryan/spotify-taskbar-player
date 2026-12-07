@@ -16,6 +16,10 @@ _BASE = "https://api.spotify.com/v1"
 _RATE_LIMIT_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), ".rate_limit"
 )
+_RADIO_PAUSE_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), ".radio_replace_paused"
+)
+_RADIO_PAUSE_SECONDS = 7 * 24 * 3600  # retry the radio replace once a week
 
 
 class SpotifyAPI:
@@ -27,6 +31,8 @@ class SpotifyAPI:
         self._last_art_url = None
         self._last_art_bytes = None
         self._rate_limited_until = self._load_rate_limit()
+        # Until when to skip the radio replace (uris play breaks Spotify)
+        self._radio_replace_paused_until = self._load_radio_pause()
 
     def search_tracks(self, query, limit=8, offset=0):
         """
@@ -173,8 +179,11 @@ class SpotifyAPI:
             print(f"[api] Play failed: {e}")
             return False, "Network error"
 
-        # For album context: replace album tracks with radio in background
-        if track_uri and context_uri and "album" in context_uri:
+        # For album context: replace album tracks with radio in background.
+        # Skipped for a week once Spotify has been seen breaking on it (see
+        # _replace_album_with_radio), so searches don't stutter.
+        if (track_uri and context_uri and "album" in context_uri
+                and time.time() >= self._radio_replace_paused_until):
             t = threading.Thread(
                 target=self._replace_album_with_radio,
                 args=(track_uri, context_uri, token),
@@ -266,7 +275,27 @@ class SpotifyAPI:
             # Replay: current track continues at same position, radio songs as queue
             # Using uris list (not POST /queue) so next search replaces cleanly
             uris = [track_uri] + radio_uris
+            sent_at = time.time()
             _api_put_play({"uris": uris, "position_ms": progress}, token)
+
+            # Since Sept/Oct 2026 Spotify answers a uris play with "OK" but then
+            # plays nothing. Check that music is still playing, and if not,
+            # restart the song inside its album where it left off.
+            time.sleep(2)
+            state = _api_get("/me/player", token)
+            if state.get("item") is None:
+                self._radio_replace_paused_until = time.time() + _RADIO_PAUSE_SECONDS
+                self._save_radio_pause()
+                resume_ms = progress + int((time.time() - sent_at) * 1000)
+                _api_put_play({
+                    "context_uri": context_uri,
+                    "offset": {"uri": track_uri},
+                    "position_ms": resume_ms,
+                }, token)
+                print("[api] Radio replace stopped playback, restored album play. "
+                      "Skipping radio replace for 7 days.", flush=True)
+                return
+
             print(f"[api] Replaced album queue with {len(radio_uris)} radio songs")
 
         except Exception as e:
@@ -354,6 +383,22 @@ class SpotifyAPI:
     def is_rate_limited(self):
         """True if we're currently rate-limited by Spotify."""
         return time.time() < self._rate_limited_until
+
+    @staticmethod
+    def _load_radio_pause():
+        """Load persisted radio-replace pause timestamp (survives app restarts)."""
+        try:
+            with open(_RADIO_PAUSE_FILE) as f:
+                return float(f.read().strip())
+        except (FileNotFoundError, ValueError):
+            return 0.0
+
+    def _save_radio_pause(self):
+        try:
+            with open(_RADIO_PAUSE_FILE, "w") as f:
+                f.write(str(self._radio_replace_paused_until))
+        except OSError:
+            pass
 
     @staticmethod
     def _load_rate_limit():
