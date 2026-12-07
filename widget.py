@@ -122,6 +122,7 @@ class PlayerWidget(QWidget):
         # State
         self._drag_pos = None
         self._taskbar_y = 0
+        self._last_screen_geom = None  # primary screen shape we last placed ourselves on
         self._last_title = None
         self._last_artist = None
         self._progress = 0.0        # 0.0–1.0 song progress
@@ -178,8 +179,9 @@ class PlayerWidget(QWidget):
         # Position on the taskbar
         self._position_on_taskbar()
 
-        # Re-position when screen geometry changes (resolution change, laptop wake, etc.)
-        QApplication.primaryScreen().geometryChanged.connect(self._position_on_taskbar)
+        # Screen changes (new primary monitor, resolution, sleep/wake) are caught
+        # by _snap_back_to_taskbar() on the 250ms timer, not by Qt signals:
+        # the signals miss some of these cases on Windows.
 
         # System tray icon
         self._setup_tray()
@@ -760,35 +762,108 @@ class PlayerWidget(QWidget):
 
     _CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 
-    def _position_on_taskbar(self):
-        """Place the widget centered vertically ON the taskbar."""
+    # Default gap between the widget's right edge and the screen's right edge
+    _DEFAULT_RIGHT_OFFSET = 160
+
+    def _taskbar_geometry(self):
+        """Return (full, avail, taskbar_h) for the primary screen, or None."""
         screen = QApplication.primaryScreen()
+        if screen is None:
+            return None
         full = screen.geometry()
         avail = screen.availableGeometry()
-        taskbar_h = full.height() - avail.height()
-        taskbar_top = avail.bottom() + 1
+        return full, avail, full.height() - avail.height()
+
+    def _load_config(self):
+        try:
+            with open(self._CONFIG_FILE) as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _position_on_taskbar(self):
+        """Place the widget centered vertically ON the taskbar.
+
+        The left/right position is stored as the distance from the screen's
+        RIGHT edge (where the clock and tray icons are), not as a raw pixel
+        number from the left. That way it lands in the same spot next to the
+        clock on any monitor, whatever its width or scaling.
+        """
+        geom = self._taskbar_geometry()
+        if geom is None:
+            return
+        full, avail, taskbar_h = geom
+        if taskbar_h <= 0:
+            # Taskbar not reserved yet (e.g. Explorer still starting). Assume
+            # the Windows 11 default height for now; _snap_back_to_taskbar()
+            # will redo this once the real taskbar shows up.
+            taskbar_h = 48
+            taskbar_top = full.bottom() + 1 - taskbar_h
+        else:
+            taskbar_top = avail.bottom() + 1
+            self._last_screen_geom = (full.getRect(), avail.getRect())
 
         self._taskbar_y = taskbar_top + (taskbar_h - self.height()) // 2
 
-        # Restore saved x position, or default to right side
-        x = full.right() - self.width() - 160
-        try:
-            with open(self._CONFIG_FILE) as f:
-                x = json.load(f).get("x", x)
-        except (FileNotFoundError, json.JSONDecodeError, KeyError):
-            pass
+        cfg = self._load_config()
+        offset = cfg.get("right_offset")
+        if not isinstance(offset, int):
+            if isinstance(cfg.get("x"), int):
+                # Old config format: absolute x. Convert using this screen.
+                offset = full.right() - (cfg["x"] + self.width())
+            else:
+                offset = self._DEFAULT_RIGHT_OFFSET
+        x = full.right() - self.width() - offset
 
-        # Clamp x to visible screen bounds (handles resolution changes,
-        # external monitor disconnect, etc.)
+        # Clamp so the widget is always fully on the screen
         x = max(full.left(), min(x, full.right() - self.width()))
 
         self.move(x, self._taskbar_y)
 
+    def _snap_back_to_taskbar(self):
+        """Put the widget back on the taskbar if something moved it off.
+
+        Runs on the 250ms timer. Two cases:
+        - The main monitor changed (you picked a different primary display,
+          changed resolution, or plugged/unplugged one): re-place from the
+          saved right-edge distance.
+        - Windows moved our window on its own (sleep/wake with two monitors
+          shuffles windows around, and when the displays come back their
+          sizes are the same as before, so Qt reports no change): put the
+          widget back at the taskbar height.
+        """
+        if self._drag_pos:  # user is dragging, leave it alone
+            return
+        geom = self._taskbar_geometry()
+        if geom is None:
+            return
+        full, avail, taskbar_h = geom
+        if taskbar_h <= 0:
+            # Taskbar not reserved yet (Explorer still waking up). Try again
+            # on the next tick rather than placing ourselves off-screen.
+            return
+        if (full.getRect(), avail.getRect()) != self._last_screen_geom:
+            self._position_on_taskbar()
+            return
+        expected_y = avail.bottom() + 1 + (taskbar_h - self.height()) // 2
+        x = max(full.left(), min(self.x(), full.right() - self.width()))
+        if self.y() != expected_y or x != self.x():
+            self._taskbar_y = expected_y
+            self.move(x, expected_y)
+
     def _save_position(self):
-        """Persist the current x position so it survives restarts."""
+        """Persist the position as distance from the screen's right edge."""
+        geom = self._taskbar_geometry()
+        if geom is None:
+            return
+        full = geom[0]
+        cfg = self._load_config()
+        cfg.pop("x", None)
+        cfg["right_offset"] = full.right() - (self.x() + self.width())
         try:
             with open(self._CONFIG_FILE, "w") as f:
-                json.dump({"x": self.x()}, f)
+                json.dump(cfg, f)
         except OSError:
             pass
 
@@ -804,6 +879,7 @@ class PlayerWidget(QWidget):
                     self._hidden_for_fullscreen = False
                     self.show()
                 if self.isVisible():
+                    self._snap_back_to_taskbar()
                     hwnd = int(self.winId())
                     SWP = 0x0002 | 0x0001 | 0x0010  # NOMOVE|NOSIZE|NOACTIVATE
                     ctypes.windll.user32.SetWindowPos(
