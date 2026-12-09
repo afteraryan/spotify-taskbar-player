@@ -53,6 +53,9 @@ ctypes.windll.user32.GetWindowLongW.restype = wintypes.LONG
 
 # ── auto-start helpers ────────────────────────────────────────
 
+# How long after starting a Spotify login before clicking the spinner cancels it
+LOGIN_CANCEL_DELAY_MS = 3000
+
 _REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _REG_NAME = "SpotifyTaskbarPlayer"
 
@@ -133,6 +136,8 @@ class PlayerWidget(QWidget):
         self._search_expanded = False  # True while search icon is visible
         self._search_mode = False      # True while in inline search mode
         self._search_loading = False   # True while a search API call is in-flight
+        self._logging_in = False       # True while waiting for the browser login
+        self._login_cancellable = False  # True once clicking the spinner may cancel it
         self._spinner_angle = 0        # rotation angle for loading spinner
         self._spinner_target = "search"  # which button the spinner is on
         self._play_loading = False     # True while checking Web API on play press
@@ -160,6 +165,13 @@ class PlayerWidget(QWidget):
         _lr_p.end()
 
         # Spinner timer (rotates the loading icon on search or play button)
+        # Click-to-cancel on the login spinner only turns on after this delay,
+        # so a quick double click on search doesn't cancel the login it just started
+        self._login_cancel_timer = QTimer(self)
+        self._login_cancel_timer.setSingleShot(True)
+        self._login_cancel_timer.setInterval(LOGIN_CANCEL_DELAY_MS)
+        self._login_cancel_timer.timeout.connect(self._allow_login_cancel)
+
         self._spinner_timer = QTimer(self)
         self._spinner_timer.setInterval(30)
         self._spinner_timer.timeout.connect(self._spin_icon)
@@ -334,6 +346,9 @@ class PlayerWidget(QWidget):
         """Slide the search icon out — unless search popup is open."""
         if not self._search_expanded:
             return
+        # Keep the spinner visible while waiting for the browser login
+        if self._logging_in:
+            return
         # Keep expanded while search popup is visible
         if self._search_popup and self._search_popup.isVisible():
             return
@@ -459,6 +474,16 @@ class PlayerWidget(QWidget):
             self._exit_search_mode()
             return
 
+        # A login is already waiting for the browser. Never start a second one:
+        # it would replace (and destroy) the running login thread, which makes
+        # Qt abort the app. After a few seconds a click cancels the wait instead.
+        if self._logging_in:
+            if self._login_cancellable:
+                self._login_cancellable = False   # one cancel is enough
+                self.btn_search.setToolTip("Cancelling login...")
+                self._spotify_auth.cancel_login()  # _on_login_done follows shortly
+            return
+
         # Check if client ID is configured
         if not CLIENT_ID:
             from PySide6.QtWidgets import QMessageBox
@@ -570,13 +595,38 @@ class PlayerWidget(QWidget):
             def run(self):
                 self.done.emit(self._auth.login())
 
+        # Spin the search icon and keep it on screen until the login finishes,
+        # so it is clear something is happening while the user is in the browser
+        self._logging_in = True
+        self._login_cancellable = False
+        self._expand_search()
+        self._set_search_loading(True)
+        self.btn_search.setToolTip(
+            "Waiting for you to log in to Spotify in your browser")
+        self._login_cancel_timer.start()
+
         self._login_worker = _LoginWorker(self._spotify_auth)
         self._login_worker.done.connect(self._on_login_done)
         self._login_worker.start()
 
+    def _allow_login_cancel(self):
+        """A few seconds into the login: clicking the spinner may now cancel it."""
+        if not self._logging_in:
+            return
+        self._login_cancellable = True
+        self.btn_search.setToolTip(
+            "Waiting for you to log in to Spotify in your browser. Click to cancel.")
+
     def _on_login_done(self, success):
+        self._logging_in = False
+        self._login_cancellable = False
+        self._login_cancel_timer.stop()
+        self._set_search_loading(False)
+        self.btn_search.setToolTip("")
         if success:
             self._enter_search_mode()
+        elif not self._hovered:
+            self._collapse_search()
 
     def _on_search_popup_closed(self):
         """When the search popup closes, exit search mode and collapse icon."""

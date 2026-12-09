@@ -12,6 +12,7 @@ import os
 import json
 import time
 import secrets
+import threading
 import hashlib
 import base64
 import webbrowser
@@ -41,6 +42,7 @@ class SpotifyAuth:
         self._access_token = None
         self._refresh_token = None
         self._expires_at = 0.0
+        self._login_cancelled = threading.Event()  # set by cancel_login()
         self._load_tokens()
 
     # -- public API ------------------------------------------------------
@@ -75,10 +77,19 @@ class SpotifyAuth:
 
         verifier, challenge = _generate_pkce_pair()
         state = secrets.token_urlsafe(32)
+        self._login_cancelled.clear()
 
         # Start the local callback server BEFORE opening the browser
-        server = HTTPServer(("127.0.0.1", 8888), _CallbackHandler)
-        server.timeout = 120  # give user 2 minutes to log in
+        try:
+            server = HTTPServer(("127.0.0.1", 8888), _CallbackHandler)
+        except OSError as e:
+            # Port 8888 is taken by another program. Fail cleanly instead of
+            # crashing the login thread (which would leave the spinner stuck).
+            print(f"[auth] Could not start the login callback server: {e}")
+            return False
+        # Wait in short slices so a cancel request is noticed within half a second
+        server.timeout = 0.5
+        server.got_request = False
         server.auth_code = None
         server.auth_state = None
 
@@ -94,9 +105,21 @@ class SpotifyAuth:
         }
         webbrowser.open(f"{_AUTH_URL}?{urlencode(params)}")
 
-        # Wait for exactly one callback request
-        server.handle_request()
-        server.server_close()
+        # Wait for one callback request, for up to 2 minutes, unless cancelled.
+        # Closing the browser tab sends nothing, so the deadline or a cancel
+        # from the widget is the only way to stop waiting in that case.
+        deadline = time.time() + 120
+        try:
+            while (not server.got_request
+                   and not self._login_cancelled.is_set()
+                   and time.time() < deadline):
+                server.handle_request()  # returns after 0.5s if nothing arrives
+        finally:
+            server.server_close()
+
+        if self._login_cancelled.is_set():
+            print("[auth] Login cancelled.")
+            return False
 
         # Validate
         if not server.auth_code:
@@ -108,6 +131,10 @@ class SpotifyAuth:
 
         # Exchange authorization code for tokens
         return self._exchange_code(server.auth_code, verifier)
+
+    def cancel_login(self):
+        """Ask a running login() to stop waiting. It returns False within ~0.5s."""
+        self._login_cancelled.set()
 
     def logout(self):
         """Delete stored tokens."""
@@ -219,6 +246,7 @@ class _CallbackHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         query = parse_qs(urlparse(self.path).query)
+        self.server.got_request = True
         self.server.auth_code = query.get("code", [None])[0]
         self.server.auth_state = query.get("state", [None])[0]
 
