@@ -14,6 +14,7 @@ import time
 import secrets
 import threading
 import hashlib
+import html
 import base64
 import webbrowser
 import urllib.request
@@ -249,18 +250,37 @@ class _CallbackHandler(BaseHTTPRequestHandler):
         self.server.got_request = True
         self.server.auth_code = query.get("code", [None])[0]
         self.server.auth_state = query.get("state", [None])[0]
+        error = query.get("error", [None])[0]
 
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html")
-        self.end_headers()
-        self.wfile.write(
-            b"<html><body style='font-family:Segoe UI,sans-serif;text-align:center;"
-            b"padding:60px;background:#181818;color:white'>"
-            b"<h2 style='color:#1ED760'>Connected to Spotify!</h2>"
-            b"<p>You can close this tab and return to the player.</p>"
-            b"<script>setTimeout(function(){window.close()},2000)</script>"
-            b"</body></html>"
+        # Spotify sends the browser here after the user clicks Agree or Cancel.
+        # Agree adds ?code=..., Cancel adds ?error=access_denied.
+        if self.server.auth_code:
+            heading, color = "Connected to Spotify", "#1ED760"
+            text = "You can close this tab and return to the player."
+        elif error == "access_denied":
+            heading, color = "Spotify login cancelled", "white"
+            text = ("The player was not given access to Spotify. You can close this tab. "
+                    "To try again, click the search icon on the player.")
+        else:
+            heading, color = "Spotify login did not work", "white"
+            reason = f"Spotify said: {html.escape(error)}. " if error else ""
+            text = (f"{reason}You can close this tab. "
+                    "To try again, click the search icon on the player.")
+
+        page = (
+            "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            f"<title>{heading}</title></head>"
+            "<body style='font-family:Segoe UI,sans-serif;text-align:center;"
+            "padding:60px;background:#181818;color:white'>"
+            f"<h2 style='color:{color}'>{heading}</h2>"
+            f"<p>{text}</p>"
+            "<script>setTimeout(function(){window.close()},2000)</script>"
+            "</body></html>"
         )
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(page.encode("utf-8"))
 
     def log_message(self, format, *args):
         pass  # suppress server access logs
